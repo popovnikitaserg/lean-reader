@@ -4,6 +4,7 @@ import networkx as nx
 
 from lean2graph.source.comments import tokenize_comments
 from lean2graph.graphs.proof_claim import ProofClaimGraph
+from lean2graph.validate.validation import _proof_reachability_graph
 
 
 def test_nested_comments_tokenizer() -> None:
@@ -66,8 +67,15 @@ def test_proof_claim_graph_have_exact(tmp_path: Path) -> None:
                         "syntax_kind": "Lean.Parser.Tactic.exact",
                         "range": {"start": {"line": 3, "column": 2}},
                         "assignments": [
-                        {"kind": "direct", "expr_pretty": "_fvar.hpq"}
+                            {
+                                "kind": "direct",
+                                "expr_pretty": "_fvar.hpq",
+                                "used_fvars": [
+                                    {"fvar_id": "_uniq.1", "user_name": "hpq"}
+                                ],
+                            }
                         ],
+                        "used_fvars": [],
                         "goals_after": [],
                         "status": "complete",
                     }
@@ -81,6 +89,13 @@ def test_proof_claim_graph_have_exact(tmp_path: Path) -> None:
     assert sum(node["kind"] == "claim" for node in data["nodes"]) >= 2
     assert not any(node.get("role") == "hypothesis" for node in data["nodes"])
     assert sum(node["kind"] == "inference" for node in data["nodes"]) == 2
+    exact_step = next(
+        node for node in data["nodes"]
+        if node["kind"] == "inference" and node["tactic_text"] == "exact hpq"
+    )
+    assert exact_step["used_fvars"] == [
+        "claim:project-test:have_exact:intermediate:1:0"
+    ]
     loaded = nx.read_graphml(graphml_path)
     assert loaded.number_of_nodes() == len(data["nodes"])
 
@@ -307,6 +322,169 @@ def test_calc_rows_use_lean_expected_types(tmp_path: Path) -> None:
     ]
     assert len(calc_steps) == 2
     assert all(step["status"] == "complete" for step in calc_steps)
+
+
+def test_calc_rows_ignore_nested_tactics_and_use_source_rows(tmp_path: Path) -> None:
+    source = (
+        "theorem calc_nested (n : Nat) : n ≤ n := by\n"
+        "  calc\n"
+        "    n = n := by rfl\n"
+        "    _ ≤ n := by\n"
+        "      have h : n ≤ n := Nat.le_refl n\n"
+        "      exact h\n"
+        "    _ = n := by\n"
+        "      have h : n = n := rfl\n"
+        "      exact h\n"
+    )
+    graph = ProofClaimGraph("project-test", "calc_nested")
+    graph.add_declaration(
+        {
+            "name": "calc_nested",
+            "module": "Main",
+            "kind": "thm",
+            "range": {
+                "start": {"line": 1, "column": 0},
+                "end": {"line": 9, "column": 14},
+            },
+            "statement_context": {
+                "variables": [
+                    {"name": "n", "type_pretty": "Nat", "fvar_id": "f-n"}
+                ],
+                "goal_pretty": "n ≤ n",
+                "goal_expr_id": "expr:goal",
+            },
+        },
+        [
+            (
+                "calc",
+                json.dumps(
+                    {
+                        "ordinal": 1,
+                        "graph_ordinal": 1,
+                        "synthetic_syntax": False,
+                        "tactic_text": (
+                            "calc\n"
+                            "  n = n := by rfl\n"
+                            "  _ ≤ n := by\n"
+                            "    have h : n ≤ n := Nat.le_refl n\n"
+                            "    exact h\n"
+                            "  _ = n := by\n"
+                            "    have h : n = n := rfl\n"
+                            "    exact h"
+                        ),
+                        "syntax_kind": "Lean.calcTactic",
+                        "range": {
+                            "start": {"line": 2, "column": 2},
+                            "end": {"line": 9, "column": 14},
+                        },
+                        "goals_after": [],
+                        "assignments": [{"kind": "direct", "expr_pretty": "proof"}],
+                    }
+                ),
+            ),
+            (
+                "have-h",
+                json.dumps(
+                    {
+                        "ordinal": 2,
+                        "synthetic_syntax": False,
+                        "tactic_text": "have h : n ≤ n := Nat.le_refl n",
+                        "syntax_kind": "Lean.Parser.Tactic.tacticHave__",
+                        "range": {
+                            "start": {"line": 5, "column": 6},
+                            "end": {"line": 5, "column": 38},
+                        },
+                        "assignments": [
+                            {
+                                "kind": "direct",
+                                "expr_pretty": "Nat.le_refl n",
+                                "used_fvars": [
+                                    {"fvar_id": "f-n", "user_name": "n"}
+                                ],
+                            }
+                        ],
+                        "goals_before": [
+                            {
+                                "locals": [
+                                    {
+                                        "fvar_id": "f-n",
+                                        "user_name": "n",
+                                        "type_pretty": "Nat",
+                                    }
+                                ],
+                                "target_pretty": "n ≤ n",
+                            }
+                        ],
+                        "goals_after": [
+                            {
+                                "locals": [
+                                    {
+                                        "fvar_id": "f-n",
+                                        "user_name": "n",
+                                        "type_pretty": "Nat",
+                                    },
+                                    {
+                                        "fvar_id": "f-h",
+                                        "user_name": "h",
+                                        "type_pretty": "n ≤ n",
+                                        "type_expr_id": "expr:h",
+                                    },
+                                ],
+                                "target_pretty": "n ≤ n",
+                            }
+                        ],
+                    }
+                ),
+            ),
+        ],
+        [],
+        term_records=[
+            {
+                "module": "Main",
+                "range": {
+                    "start": {"line": 5, "column": 32},
+                    "end": {"line": 5, "column": 44},
+                },
+                "term_text": "Nat.le_refl",
+                "expected_type_pretty": "Type",
+                "expected_type_expr_id": "expr:wrong-type",
+            }
+        ],
+        source_text=source,
+    )
+
+    json_path, _ = graph.write(tmp_path)
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    calc_steps = [
+        node for node in data["nodes"]
+        if node.get("kind") == "inference"
+        and node.get("syntax_kind") == "Lean.calcStep"
+    ]
+    calc_claims = sorted(
+        (
+            node for node in data["nodes"]
+            if node.get("kind") == "claim"
+            and str(node.get("user_name", "")).startswith("calc_")
+        ),
+        key=lambda node: node["user_name"],
+    )
+
+    assert len(calc_steps) == 3
+    assert [step["range"]["start"]["line"] for step in calc_steps] == [3, 4, 7]
+    assert [claim["statement_pretty"] for claim in calc_claims] == [
+        "n = n",
+        "n ≤ n",
+        "n = n",
+    ]
+    assert all(claim["statement_pretty"] for claim in calc_claims)
+    assert "have h" in calc_steps[1]["tactic_text"]
+    h_claim = next(node for node in data["nodes"] if node.get("user_name") == "h")
+    proof_graph = _proof_reachability_graph(data)
+    final = next(
+        node["id"] for node in data["nodes"]
+        if node.get("role") == "final_goal"
+    )
+    assert h_claim["id"] in nx.ancestors(proof_graph, final)
 
 
 def test_nested_steps_and_case_scopes_are_preserved(tmp_path: Path) -> None:

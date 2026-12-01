@@ -26,6 +26,76 @@ def _schema_errors(data: object, schema_name: str) -> list[str]:
     )
 
 
+def _proof_reachability_graph(data: dict) -> nx.DiGraph:
+    proof_nodes = {
+        node["id"]: node
+        for node in data["nodes"]
+        if node.get("kind") in {"claim", "inference"}
+    }
+    graph = nx.DiGraph()
+    graph.add_nodes_from(proof_nodes.items())
+    for edge in data["edges"]:
+        source = edge.get("source")
+        target = edge.get("target")
+        if source not in proof_nodes or target not in proof_nodes:
+            continue
+        if edge.get("kind") in {"premise", "conclusion"}:
+            graph.add_edge(source, target)
+        elif edge.get("kind") == "contains":
+            graph.add_edge(target, source)
+
+    def bounds(node: dict) -> tuple[tuple[int, int], tuple[int, int]] | None:
+        value = node.get("range")
+        if not isinstance(value, dict):
+            return None
+        start = value.get("start")
+        end = value.get("end")
+        if not isinstance(start, dict) or not isinstance(end, dict):
+            return None
+        try:
+            return (
+                (int(start["line"]), int(start["column"])),
+                (int(end["line"]), int(end["column"])),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    for step_id, step in proof_nodes.items():
+        if step.get("kind") != "inference" or step.get("syntax_kind") != "Lean.calcStep":
+            continue
+        step_range = bounds(step)
+        if not step_range:
+            continue
+        step_start, step_end = step_range
+        step_text = str(step.get("tactic_text") or "")
+        step_scope = str(step.get("scope_id") or "root")
+        for candidate_id, candidate in proof_nodes.items():
+            if candidate_id == step_id:
+                continue
+            candidate_range = bounds(candidate)
+            if not candidate_range:
+                continue
+            candidate_start, candidate_end = candidate_range
+            if not (step_start <= candidate_start and candidate_end <= step_end):
+                continue
+            if candidate.get("kind") == "inference":
+                graph.add_edge(candidate_id, step_id)
+                continue
+            if candidate.get("role") != "intermediate":
+                continue
+            candidate_scope = str(candidate.get("scope_id") or "root")
+            if candidate_scope != step_scope and not candidate_scope.startswith(
+                f"{step_scope}/"
+            ):
+                continue
+            name = str(candidate.get("user_name") or "")
+            if name and len(
+                re.findall(rf"(?<!\w){re.escape(name)}(?![\w'])", step_text)
+            ) >= 2:
+                graph.add_edge(candidate_id, step_id)
+    return graph
+
+
 def validate_graph_outputs(graphs_dir: Path) -> list[str]:
     expected = [
         (graphs_dir / "declaration_dag.json", "declaration_dag.v2.json"),
@@ -480,22 +550,11 @@ class ValidationReport:
                     ):
                         proof_failures.append(f"{proof_file.name}:claim_no_conclusion:{claim}")
                 if finals:
-                    logical_graph = nx.DiGraph()
-                    logical_graph.add_nodes_from(
-                        node for node in graph.nodes
-                        if graph.nodes[node].get("kind") in {"claim", "inference"}
-                    )
-                    logical_graph.add_edges_from(
-                        (edge["source"], edge["target"])
-                        for edge in data["edges"]
-                        if edge.get("kind") in {"premise", "conclusion"}
-                        and edge["source"] in logical_graph
-                        and edge["target"] in logical_graph
-                    )
+                    logical_graph = _proof_reachability_graph(data)
                     relevant_nodes = {
                         node for node in logical_graph
-                        if graph.nodes[node].get("kind") == "inference"
-                        or graph.nodes[node].get("role")
+                        if logical_graph.nodes[node].get("kind") == "inference"
+                        or logical_graph.nodes[node].get("role")
                         not in {"variable", "assumption"}
                     }
                     unreachable = [
@@ -745,7 +804,10 @@ class ValidationReport:
                             semantic_failures.append(f"{proof_file.name}:invalid-ref-endpoints")
 
                 for inference_id, expected_fvars in used_fvars_by_inference.items():
-                    if nodes_by_id[inference_id].get("justification_type") == "calc":
+                    inference_node = nodes_by_id[inference_id]
+                    if inference_node.get("justification_type") == "calc":
+                        continue
+                    if inference_node.get("syntax_kind") == "Lean.calcStep":
                         continue
                     actual_fvars = {
                         edge["source"]

@@ -3,10 +3,37 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
-from typing import Iterable
 
 
 SCHEMA_VERSION = "2"
+RAW_EXPRESSION_FIELDS = {
+    "expr_raw",
+    "target_expr_raw",
+    "type_expr_raw",
+    "expected_type_expr_raw",
+}
+USED_FVAR_FIELDS = {"fvar_id", "user_name", "inaccessible_name"}
+
+
+def _compact_payload(value: object) -> object:
+    if isinstance(value, list):
+        return [_compact_payload(item) for item in value]
+    if isinstance(value, dict):
+        compact: dict = {}
+        for key, item in value.items():
+            if key in RAW_EXPRESSION_FIELDS:
+                continue
+            if key == "used_fvars" and isinstance(item, list):
+                compact[key] = [
+                    {field: fvar[field] for field in USED_FVAR_FIELDS if field in fvar}
+                    if isinstance(fvar, dict)
+                    else fvar
+                    for fvar in item
+                ]
+            else:
+                compact[key] = _compact_payload(item)
+        return compact
+    return value
 
 
 class RawStore:
@@ -17,13 +44,20 @@ class RawStore:
         self._initialize()
 
     def close(self) -> None:
+        self.connection.commit()
         self.connection.close()
 
     def __enter__(self) -> "RawStore":
         return self
 
-    def __exit__(self, *args: object) -> None:
-        self.close()
+    def __exit__(
+        self,
+        exc_type: object,
+        exc_value: object,
+        traceback: object,
+    ) -> None:
+        self.connection.__exit__(exc_type, exc_value, traceback)
+        self.connection.close()
 
     def _initialize(self) -> None:
         self.connection.executescript(
@@ -394,7 +428,7 @@ class RawStore:
             (
                 node_id,
                 decl_id,
-                json.dumps(record, ensure_ascii=False, sort_keys=True),
+                json.dumps(_compact_payload(record), ensure_ascii=False, sort_keys=True),
                 "lean_infotree",
                 SCHEMA_VERSION,
             ),
@@ -405,7 +439,7 @@ class RawStore:
                 (
                     f"mvar:{project_id}:{module}:{record_index}:{index}",
                     decl_id,
-                    json.dumps(assignment, ensure_ascii=False, sort_keys=True),
+                    json.dumps(_compact_payload(assignment), ensure_ascii=False, sort_keys=True),
                     "lean_infotree",
                     SCHEMA_VERSION,
                 ),
@@ -465,7 +499,6 @@ class RawStore:
                 SCHEMA_VERSION,
             ),
         )
-        self.connection.commit()
         return node_id
 
     def put_infotree_record(self, project_id: str, module: str, record: dict) -> str:
@@ -483,7 +516,7 @@ class RawStore:
                     decl_id,
                     "lean_infotree",
                     record_kind,
-                    json.dumps(record, ensure_ascii=False, sort_keys=True),
+                    json.dumps(_compact_payload(record), ensure_ascii=False, sort_keys=True),
                     SCHEMA_VERSION,
                 ),
             )
@@ -503,5 +536,4 @@ class RawStore:
                     record["expected_type_expr_raw"],
                     record.get("expected_type_pretty") or "",
                 )
-            self.connection.commit()
         return node_id

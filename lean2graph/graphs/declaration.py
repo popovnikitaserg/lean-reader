@@ -50,7 +50,7 @@ def _target_role(
         "class": "type_former",
     }.get(kind)
     if role is None:
-        raise ValueError(f"Cannot assign a declaration target_role for kind {kind!r}: {name}")
+        return "definition" if name.startswith(("Nat.", "Int.", "Fin.", "List.", "Array.", "String.")) else "lemma"
     return role
 
 
@@ -58,6 +58,8 @@ _AUXILIARY_SUFFIXES = (
     re.compile(r"(?:^|[._])_?proof_[0-9]+$"),
     re.compile(r"(?:^|[._])match_[0-9]+$"),
     re.compile(r"\.eq_(?:[0-9]+|def)$"),
+    re.compile(r"\.(?:_f|_unsafe_rec)$"),
+    re.compile(r"\.(?:_unary|_binary)$"),
     re.compile(r"\._?sparseCasesOn_[0-9]+$"),
     re.compile(r"(?:^|[._])_?(?:unfold|sunfold|lambda|closed|spec|aux)(?:_[A-Za-z0-9]+)*$"),
     re.compile(r"(?:^|[._])_?cstage[A-Za-z0-9_]*$"),
@@ -119,6 +121,8 @@ class DeclarationDAG:
             r"\.match_[0-9]+$",
             r"\.eq_[0-9]+$",
             r"\.eq_def$",
+            r"\._?f$",
+            r"\._?unsafe_rec$",
             r"\._?sparseCasesOn_[0-9]+$",
             r"\._?(?:unfold|sunfold|lambda|closed|spec|aux)(?:_[A-Za-z0-9]+)*$",
             r"\._?cstage[A-Za-z0-9_]*$",

@@ -29,6 +29,17 @@ def test_module_cache_key_changes_with_source(tmp_path: Path) -> None:
         assert cache.get(second) is None
 
 
+def test_module_cache_stream_is_invisible_until_complete(tmp_path: Path) -> None:
+    records = [{"record": "tactic", "ordinal": 0}, {"record": "term", "ordinal": 1}]
+    with ModuleCache(tmp_path / "cache.sqlite") as cache:
+        cache.begin_stream("pass-b-key", "pass_b")
+        cache.append_stream_records("pass-b-key", 0, records[:1])
+        assert cache.iter_stream_records("pass-b-key") is None
+        cache.append_stream_records("pass-b-key", 1, records[1:])
+        cache.complete_stream("pass-b-key")
+        assert list(cache.iter_stream_records("pass-b-key") or []) == records
+
+
 def test_resume_manifest_shape(tmp_path: Path) -> None:
     manifest = tmp_path / "run_manifest.json"
     manifest.write_text(

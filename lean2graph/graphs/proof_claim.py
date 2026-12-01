@@ -27,6 +27,102 @@ def _clean_statement(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+_CALC_RELATION = re.compile(r"<=|>=|≤|≥|<|>|=|≠|≈|∈|∉|⊆|↔|≃|≡|≅|∼|∣")
+
+
+def _calc_source_rows(source_lines: list[str], range_value: dict) -> list[dict]:
+    start_line = max(1, range_value["start"]["line"])
+    end_line = min(len(source_lines), range_value["end"]["line"])
+    header_index = next(
+        (
+            index
+            for index in range(start_line - 1, end_line)
+            if source_lines[index].strip() == "calc"
+        ),
+        None,
+    )
+    if header_index is None:
+        return []
+
+    def is_code_line(line: str) -> bool:
+        stripped = line.strip()
+        return bool(stripped) and not stripped.startswith(("--", "/-", "*", "-/"))
+
+    body_lines = [
+        (index, source_lines[index])
+        for index in range(header_index + 1, end_line)
+        if is_code_line(source_lines[index])
+    ]
+    if not body_lines:
+        return []
+    body_indent = min(
+        len(line) - len(line.lstrip())
+        for _, line in body_lines
+    )
+    row_starts = [
+        index
+        for index, line in body_lines
+        if len(line) - len(line.lstrip()) == body_indent
+    ]
+
+    rows = []
+    previous_right = ""
+    for row_index, start_index in enumerate(row_starts):
+        stop_index = (
+            row_starts[row_index + 1]
+            if row_index + 1 < len(row_starts)
+            else end_line
+        )
+        segment_lines = source_lines[start_index:stop_index]
+        segment = "\n".join(segment_lines).rstrip()
+        assignment = re.search(r":=(?!=)", segment)
+        if not assignment:
+            continue
+        left_side = segment[:assignment.start()]
+        relation = _CALC_RELATION.search(left_side)
+        if not relation:
+            continue
+        left_operand = left_side[:relation.start()].strip()
+        right_operand = left_side[relation.end():].strip()
+        if left_operand == "_" and previous_right:
+            left_operand = previous_right
+        statement = _clean_statement(
+            f"{left_operand} {relation.group(0)} {right_operand}"
+        )
+        if not statement or not right_operand:
+            continue
+        previous_right = right_operand
+
+        before_assignment = segment[:assignment.start()]
+        assignment_line = start_index + before_assignment.count("\n") + 1
+        assignment_column = len(before_assignment.rsplit("\n", 1)[-1]) + 2
+        rows.append(
+            {
+                "start_line": start_index + 1,
+                "text": segment,
+                "statement": statement,
+                "rhs_text": segment[assignment.end():].strip(),
+                "assignment_line": assignment_line,
+                "assignment_column": assignment_column,
+                "range": {
+                    "start": {"line": start_index + 1, "column": body_indent},
+                    "end": {
+                        "line": stop_index,
+                        "column": len(source_lines[stop_index - 1].rstrip()),
+                    },
+                },
+                "claim_range": {
+                    "start": {"line": start_index + 1, "column": body_indent},
+                    "end": {
+                        "line": assignment_line,
+                        "column": assignment_column,
+                    },
+                },
+            }
+        )
+    return rows
+
+
 def _normalize_range(value: dict | None) -> dict | None:
     if not isinstance(value, dict):
         return None
@@ -42,6 +138,19 @@ def _normalize_range(value: dict | None) -> dict | None:
     if result["end"]["line"] <= 0:
         return None
     return result
+
+
+def _is_inaccessible_name(item: dict) -> bool:
+    raw_name = str(item.get("name", item.get("user_name", "")))
+    if bool(item.get("inaccessible_name", False)):
+        return True
+    return (
+        not raw_name
+        or raw_name == "_"
+        or "✝" in raw_name
+        or "._@" in raw_name
+        or "_hyg" in raw_name
+    )
 
 
 def _rewrite_entries(tactic_text: str) -> list[dict[str, str]]:
@@ -269,8 +378,8 @@ class ProofClaimGraph:
         def display_name(item: dict) -> tuple[str, bool]:
             nonlocal anon_index
             raw_name = str(item.get("name", item.get("user_name", "")))
-            inaccessible = bool(item.get("inaccessible_name", False))
-            if not raw_name or raw_name == "_" or inaccessible:
+            inaccessible = _is_inaccessible_name(item)
+            if inaccessible:
                 anon_index += 1
                 return f"h_anon_{anon_index}", True
             return raw_name, False
@@ -386,7 +495,7 @@ class ProofClaimGraph:
             if fvar_id and fvar_id in fvar_claim_ids:
                 return fvar_claim_ids[fvar_id]
             raw_name = str(local.get("user_name", local.get("name", "")))
-            inaccessible = bool(local.get("inaccessible_name", False))
+            inaccessible = _is_inaccessible_name(local)
             if (
                 scope_id == "root"
                 and raw_name in initial_names
@@ -441,62 +550,62 @@ class ProofClaimGraph:
         ) -> tuple[list[str], bool]:
             if not range_value or not source_lines:
                 return [], False
-            tactic_lines = str(payload.get("tactic_text", "")).splitlines()
-            if tactic_lines and tactic_lines[0].strip() == "calc":
-                tactic_lines = tactic_lines[1:]
-            row_lines = [
-                (index, line)
-                for index, line in enumerate(tactic_lines, start=1)
-                if line.strip()
-            ]
-            if not row_lines:
+            calc_rows = _calc_source_rows(source_lines, range_value)
+            if not calc_rows:
                 return [], False
 
-            parent_start = range_value["start"]["line"]
             claim_ids: list[str] = []
             child_inference_ids: list[str] = []
             all_complete = True
-            for step_index, (line_offset, _) in enumerate(row_lines, start=1):
-                source_line_number = parent_start + line_offset
-                if source_line_number < 1 or source_line_number > len(source_lines):
-                    return claim_ids, False
-                source_line = source_lines[source_line_number - 1]
-                code = source_line.strip()
-                left_side = code.split(":=", 1)[0] if ":=" in code else ""
-                relation_match = re.search(
-                    r"(?:<=|>=|≤|≥|<|>|=|≠|≈|∈|∉|⊆)",
-                    left_side,
-                )
-                parsed = bool(left_side and relation_match and ":=" in code)
-                if not parsed:
-                    all_complete = False
-
-                assignment_column = source_line.find(":=") + 2 if ":=" in source_line else 0
+            for step_index, row in enumerate(calc_rows, start=1):
+                source_line_number = row["start_line"]
+                code = row["text"].strip()
+                parsed = bool(row["statement"])
                 candidates = []
-                for term in term_records:
-                    if term.get("module") != record.get("module"):
-                        continue
-                    term_range = _normalize_range(term.get("range"))
-                    if not term_range or term_range["start"]["line"] != source_line_number:
-                        continue
-                    expected = str(term.get("expected_type_pretty") or "")
-                    if (
-                        not expected
-                        or expected == "<none>"
-                        or expected.startswith(("Sort ", "Type "))
-                        or "?m." in expected
-                    ):
-                        continue
-                    if term_range["start"]["column"] < assignment_column:
-                        continue
-                    span = (
-                        term_range["end"]["column"] - term_range["start"]["column"]
-                    )
-                    candidates.append((span, term))
+                rhs_lines = row["rhs_text"].splitlines()
+                direct_rhs = (
+                    rhs_lines[0].split("--", 1)[0].strip()
+                    if len(rhs_lines) == 1
+                    else ""
+                )
+                if direct_rhs and not direct_rhs.startswith("by "):
+                    for term in term_records:
+                        if term.get("module") != record.get("module"):
+                            continue
+                        term_range = _normalize_range(term.get("range"))
+                        if not term_range:
+                            continue
+                        term_start = term_range["start"]
+                        term_end = term_range["end"]
+                        if (
+                            term_start["line"] != row["assignment_line"]
+                            or term_end["line"] != row["assignment_line"]
+                        ):
+                            continue
+                        term_text = str(
+                            term.get("term_text") or term.get("expr_pretty") or ""
+                        ).strip()
+                        if not term_text:
+                            source_line = source_lines[term_start["line"] - 1]
+                            term_text = source_line[
+                                term_start["column"]:term_end["column"]
+                            ].strip()
+                        if _clean_statement(term_text) != _clean_statement(direct_rhs):
+                            continue
+                        expected = str(term.get("expected_type_pretty") or "")
+                        if (
+                            not expected
+                            or expected == "<none>"
+                            or not _CALC_RELATION.search(expected)
+                            or "?m." in expected
+                        ):
+                            continue
+                        span = term_end["column"] - term_start["column"]
+                        candidates.append((span, term))
                 term_record = min(candidates, key=lambda item: item[0])[1] if candidates else None
                 if term_record is None:
                     all_complete = False
-                    claim_statement = left_side.strip()
+                    claim_statement = row["statement"]
                     type_expr_id = f"expr:{self.project_id}:{self.decl_name}:calc:{inference_count}:{step_index}"
                 else:
                     claim_statement = str(term_record["expected_type_pretty"])
@@ -516,27 +625,18 @@ class ProofClaimGraph:
                     f"claim:{self.project_id}:{self.decl_name}:"
                     f"calc:{inference_count}:{step_index}"
                 )
-                claim_range = {
-                    "start": {
-                        "line": source_line_number,
-                        "column": len(source_line) - len(source_line.lstrip()),
-                    },
-                    "end": {
-                        "line": source_line_number,
-                        "column": len(source_line.rstrip()),
-                    },
-                }
                 self._add_claim(
                     claim_id,
                     role="intermediate",
                     user_name=f"calc_{step_index}",
                     statement=claim_statement,
-                    range_value=claim_range,
+                    range_value=row["claim_range"],
                     introduced_by=child_id,
                     origin="lean_infotree" if term_record else "heuristic",
                     scope_id=scope_id,
                     type_expr_id=type_expr_id,
                 )
+                previous_claim_id = claim_ids[-1] if claim_ids else None
                 claim_ids.append(claim_id)
 
                 used_fvars_for_step: list[str] = []
@@ -557,7 +657,7 @@ class ProofClaimGraph:
                         allow_new=False,
                         inference_id=child_id,
                         scope_id=scope_id,
-                        range_value=claim_range,
+                        range_value=row["claim_range"],
                     )
                     if claim_for_fvar:
                         if claim_visible(claim_for_fvar, scope_id):
@@ -580,7 +680,7 @@ class ProofClaimGraph:
                     justification_type="term_construction",
                     tactic_text=code,
                     syntax_kind="Lean.calcStep",
-                    range=claim_range,
+                    range=row["range"],
                     range_origin="lean",
                     parent_inference=inference_id,
                     depth=int(self.graph.nodes[inference_id].get("depth", 1)) + 1,
@@ -626,10 +726,14 @@ class ProofClaimGraph:
                     importance=0.4,
                     role="side_claim",
                 )
-                self.graph.add_edge(inference_id, child_id, kind="contains")
+                # Calc rows are ordered child inferences, not hierarchy children:
+                # linking a containing inference back through contains would create
+                # a cycle with the final logical premise chain.
                 for premise in sorted(set(used_fvars_for_step)):
                     self.graph.add_edge(premise, child_id, kind="premise")
                 self.graph.add_edge(child_id, claim_id, kind="conclusion")
+                if previous_claim_id:
+                    self.graph.add_edge(previous_claim_id, child_id, kind="premise")
                 if child_inference_ids:
                     self.graph.add_edge(
                         child_inference_ids[-1],
@@ -822,7 +926,7 @@ class ProofClaimGraph:
                         inference_id=inference_id,
                         scope_id=scope_id,
                         range_value=range_value,
-                        claim_role="case_branch",
+                        claim_role="assumption",
                     )
 
             for goal in payload.get("goals_after", []) or []:
@@ -885,6 +989,8 @@ class ProofClaimGraph:
                     fvar_id = str(raw_fvar.get("fvar_id", ""))
                     user_name = str(raw_fvar.get("user_name", ""))
                     claim_id = fvar_claim_ids.get(fvar_id) or claim_names.get(user_name)
+                    if claim_id and claim_id in new_claim_ids:
+                        continue
                     if claim_id and claim_visible(claim_id, scope_id):
                         used_fvars.append(claim_id)
                     elif claim_id:
@@ -894,6 +1000,8 @@ class ProofClaimGraph:
                 else:
                     name = str(raw_fvar).removeprefix("_fvar.")
                     claim_id = claim_names.get(name)
+                    if claim_id and claim_id in new_claim_ids:
+                        continue
                     if claim_id and claim_visible(claim_id, scope_id):
                         used_fvars.append(claim_id)
                     elif claim_id:
@@ -988,8 +1096,7 @@ class ProofClaimGraph:
                     self.graph.nodes[inference_id]["used_fvars"] = []
                     self.graph.nodes[inference_id]["used_consts"] = []
                     self.graph.nodes[inference_id]["proof_term_pretty"] = None
-                    for claim_id in calc_claims:
-                        self.graph.add_edge(claim_id, inference_id, kind="premise")
+                    self.graph.add_edge(calc_claims[-1], inference_id, kind="premise")
                     if not calc_complete:
                         self.graph.nodes[inference_id]["status"] = "partial"
                         self.graph.nodes[inference_id]["partial_reason"] = "incomplete_calc_step"

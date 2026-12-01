@@ -34,6 +34,17 @@ def rawExpr (expr : Expr) : String :=
 def rawExprId (projectId declName kind : String) (expr : Expr) : String :=
   s!"expr:{projectId}:{declName}:{kind}:{hash (rawExpr expr)}"
 
+def rawExprIdFromText (projectId declName kind raw : String) : String :=
+  s!"expr:{projectId}:{declName}:{kind}:{hash raw}"
+
+def rawExprJsonOnce (seen : IO.Ref (Std.HashMap String Bool)) (id raw : String) : IO Json := do
+  let emitted ← seen.get
+  if emitted.contains id then
+    pure Json.null
+  else
+    seen.set (emitted.insert id true)
+    pure (Json.str raw)
+
 partial def collectExprSymbols (expr : Expr) (fvars : Array FVarId := #[])
     (consts : Array Name := #[]) : Array FVarId × Array Name :=
   match expr with
@@ -59,13 +70,17 @@ partial def collectExprSymbols (expr : Expr) (fvars : Array FVarId := #[])
   | _ => (fvars, consts)
 
 def localDeclJson (ctx : ContextInfo) (projectId declName : String)
-    (mctx : MetavarContext) (lctx : LocalContext) (localDecl : LocalDecl) : IO Json := do
+    (mctx : MetavarContext) (lctx : LocalContext)
+    (seenRawExprs : IO.Ref (Std.HashMap String Bool))
+    (localDecl : LocalDecl) : IO Json := do
   let (fvarId, userName, type, value?) :=
     match localDecl with
     | .cdecl _ fvarId userName type _ _ => (fvarId, userName, type, none)
     | .ldecl _ fvarId userName type value _ _ => (fvarId, userName, type, some value)
   let typePretty ← exprText ctx lctx mctx type
   let typeExprRaw := rawExpr type
+  let typeExprId := rawExprIdFromText projectId declName "local-type" typeExprRaw
+  let typeExprRawJson ← rawExprJsonOnce seenRawExprs typeExprId typeExprRaw
   let valuePretty ← match value? with
     | some value => do
         let pretty ← exprText ctx lctx mctx value
@@ -76,14 +91,15 @@ def localDeclJson (ctx : ContextInfo) (projectId declName : String)
     ("user_name", userName.toString),
     ("inaccessible_name", Json.bool (userName.isAnonymous || userName.toString.contains '✝')),
     ("type_pretty", typePretty),
-    ("type_expr_id", rawExprId projectId declName "local-type" type),
-    ("type_expr_raw", typeExprRaw),
+    ("type_expr_id", typeExprId),
+    ("type_expr_raw", typeExprRawJson),
     ("is_let", Json.bool value?.isSome),
     ("value_pretty", valuePretty),
   ]
 
 def goalStateJson (ctx : ContextInfo) (projectId declName : String)
-    (mctx : MetavarContext) (mvarId : MVarId) : IO Json := do
+    (mctx : MetavarContext) (seenRawExprs : IO.Ref (Std.HashMap String Bool))
+    (mvarId : MVarId) : IO Json := do
   match mctx.findDecl? mvarId with
   | none =>
       pure <| Json.mkObj [
@@ -95,25 +111,36 @@ def goalStateJson (ctx : ContextInfo) (projectId declName : String)
       ]
   | some decl =>
       let targetPretty ← exprText ctx decl.lctx mctx decl.type
+      let targetExprRaw := rawExpr decl.type
+      let targetExprId := rawExprIdFromText projectId declName "goal-type" targetExprRaw
+      let targetExprRawJson ← rawExprJsonOnce seenRawExprs targetExprId targetExprRaw
       let mut locals : Array Json := #[]
       for fvarId in decl.lctx.getFVarIds do
         if let some localDecl := decl.lctx.find? fvarId then
-          locals := locals.push (← localDeclJson ctx projectId declName mctx decl.lctx localDecl)
+          locals := locals.push
+            (← localDeclJson ctx projectId declName mctx decl.lctx seenRawExprs localDecl)
       pure <| Json.mkObj [
         ("mvar_id", mvarId.name.toString),
         ("target_pretty", targetPretty),
-        ("target_expr_id", rawExprId projectId declName "goal-type" decl.type),
-        ("target_expr_raw", rawExpr decl.type),
+        ("target_expr_id", targetExprId),
+        ("target_expr_raw", targetExprRawJson),
         ("locals", Json.arr locals),
       ]
 
-def usedFVarJson (ctx : ContextInfo) (projectId declName : String)
-    (mctx : MetavarContext) (lctx : LocalContext) (fvarId : FVarId) : IO Json := do
+def usedFVarJson (lctx : LocalContext) (fvarId : FVarId) : Json :=
   match lctx.find? fvarId with
   | none =>
-      pure <| Json.mkObj [("fvar_id", fvarId.name.toString)]
+      Json.mkObj [("fvar_id", fvarId.name.toString)]
   | some localDecl =>
-      localDeclJson ctx projectId declName mctx lctx localDecl
+      let userName :=
+        match localDecl with
+        | .cdecl _ _ userName _ _ _ => userName
+        | .ldecl _ _ userName _ _ _ _ => userName
+      Json.mkObj [
+        ("fvar_id", fvarId.name.toString),
+        ("user_name", userName.toString),
+        ("inaccessible_name", Json.bool (userName.isAnonymous || userName.toString.contains '✝')),
+      ]
 
 unsafe def main (args : List String) : IO Unit := do
   let projectId :: moduleName :: fileName :: _ := args
@@ -143,6 +170,7 @@ unsafe def main (args : List String) : IO Unit := do
   let ordinal ← IO.mkRef (0 : Nat)
   let tacticRecordIndex ← IO.mkRef (0 : Nat)
   let termRecordIndex ← IO.mkRef (0 : Nat)
+  let seenRawExprs ← IO.mkRef ({} : Std.HashMap String Bool)
 
   for tree in commandState.infoState.trees do
     tree.visitM'
@@ -171,8 +199,7 @@ unsafe def main (args : List String) : IO Unit := do
                   let (fvarIds, constNames) := collectExprSymbols expr
                   let mut usedFVars : Array Json := #[]
                   for fvarId in fvarIds do
-                    usedFVars := usedFVars.push
-                      (← usedFVarJson ctx projectId declName tactic.mctxAfter lctx fvarId)
+                    usedFVars := usedFVars.push (usedFVarJson lctx fvarId)
                   assignments := assignments.push <| Json.mkObj [
                     ("mvar_id", mvarId.name.toString),
                     ("kind", "direct"),
@@ -198,17 +225,11 @@ unsafe def main (args : List String) : IO Unit := do
             let mut goalsBefore : Array Json := #[]
             for mvarId in tactic.goalsBefore do
               goalsBefore := goalsBefore.push
-                (← goalStateJson ctx projectId declName tactic.mctxBefore mvarId)
+                (← goalStateJson ctx projectId declName tactic.mctxBefore seenRawExprs mvarId)
             let mut goalsAfter : Array Json := #[]
             for mvarId in tactic.goalsAfter do
               goalsAfter := goalsAfter.push
-                (← goalStateJson ctx projectId declName tactic.mctxAfter mvarId)
-            let allUsedFVars := assignments.foldl
-              (fun result assignment =>
-                match assignment.getObjValAs? (Array Json) "used_fvars" with
-                | .ok values => result ++ values
-                | .error _ => result)
-              (#[] : Array Json)
+                (← goalStateJson ctx projectId declName tactic.mctxAfter seenRawExprs mvarId)
             let allUsedConsts := assignments.foldl
               (fun result assignment =>
                 match assignment.getObjValAs? (Array Json) "used_consts" with
@@ -230,7 +251,7 @@ unsafe def main (args : List String) : IO Unit := do
               ("goals_before", Json.arr goalsBefore),
               ("goals_after", Json.arr goalsAfter),
               ("assignments", Json.arr assignments),
-              ("used_fvars", Json.arr allUsedFVars),
+              ("used_fvars", Json.arr #[]),
               ("used_consts", Json.arr allUsedConsts),
             ] |>.compress
         | .ofTermInfo term =>
@@ -242,8 +263,7 @@ unsafe def main (args : List String) : IO Unit := do
             let (fvarIds, constNames) := collectExprSymbols term.expr
             let mut usedFVars : Array Json := #[]
             for fvarId in fvarIds do
-              usedFVars := usedFVars.push
-                (← usedFVarJson ctx projectId declName ctx.mctx term.lctx fvarId)
+              usedFVars := usedFVars.push (usedFVarJson term.lctx fvarId)
             let (expected, expectedTypeId, expectedTypeRaw) ←
               match term.expectedType? with
               | some expected => do
