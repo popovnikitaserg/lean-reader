@@ -185,7 +185,7 @@ unsafe def main (args : List String) : IO Unit := do
             let recordIndex ← tacticRecordIndex.get
             tacticRecordIndex.set (recordIndex + 1)
             let tacticText ← syntaxText ctx tactic.stx
-            let synthetic := !tactic.stx.getHeadInfo matches .original .. 
+            let synthetic := !tactic.stx.getHeadInfo matches .original ..
             let declName := ctx.parentDecl?.map toString |>.getD "unknown"
             let mut assignments : Array Json := #[]
             for mvarId in tactic.goalsBefore do
