@@ -13,6 +13,9 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 
 
+DEFAULT_MATHLIB_REVISION = "v4.34.1"
+
+
 ARCHIVE_SUFFIXES = (".zip", ".tar.gz", ".tgz", ".tar")
 
 
@@ -110,7 +113,12 @@ class ProjectLoader:
                     return nested_root
         return None
 
-    def create_synthetic_project(self, root: Path) -> bool:
+    def create_synthetic_project(
+        self,
+        root: Path,
+        *,
+        mathlib_revision: str | None = None,
+    ) -> bool:
         if (root / "lakefile.toml").is_file():
             return False
         lakefile_path = root / "lakefile.lean"
@@ -152,8 +160,10 @@ class ProjectLoader:
             f"  roots := #[{root_list}]\n"
         )
         if "import Mathlib" in lean_sources or "\nopen scoped Mathlib" in lean_sources:
+            revision = f' @ "{mathlib_revision}"' if mathlib_revision else ""
             generated_lakefile += (
-                '\nrequire mathlib from git\n  "https://github.com/leanprover-community/mathlib4.git"\n'
+                '\nrequire mathlib from git\n'
+                f'  "https://github.com/leanprover-community/mathlib4.git"{revision}\n'
             )
         lakefile_path.write_text(generated_lakefile, encoding="utf-8")
         return True

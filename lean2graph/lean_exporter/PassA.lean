@@ -1,4 +1,6 @@
 import Lean
+import Lean.Elab.Frontend
+import Lean.Elab.InfoTree
 import Lean.Util.CollectAxioms
 
 open Lean Elab
@@ -192,14 +194,46 @@ unsafe def main (args : List String) : IO Unit := do
   let (header, parserState, headerMessages) ← Parser.parseHeader inputCtx
   let (beforeEnv, headerMessages) ← Elab.processHeader header {} headerMessages inputCtx
   let initialState := { Command.mkState beforeEnv headerMessages {} with infoState.enabled := true }
-  let frontendState ← IO.processCommands inputCtx parserState initialState
-  let commandState := frontendState.commandState
+  let frontendContext : Frontend.Context := { inputCtx := inputCtx }
+  let frontendStateRef ← IO.mkRef ({
+    commandState := initialState
+    parserState := parserState
+    cmdPos := parserState.pos
+  } : Frontend.State)
+  let declarationContexts ← IO.mkRef ({} : Std.HashMap Name Json)
+  let mut finished := false
+  while !finished do
+    let done ← Frontend.processCommand.run frontendContext frontendStateRef
+    let frontendState ← frontendStateRef.get
+    let commandState := frontendState.commandState
+    let env := commandState.env
+    for tree in commandState.infoState.trees do
+      tree.visitM'
+        (preNode := fun _ _ _ => pure true)
+        (postNode := fun ctx _ _ => do
+          if let some declName := ctx.parentDecl? then
+            let contexts ← declarationContexts.get
+            if !contexts.contains declName then
+              if let some ci := env.find? declName then
+                let statementContext ←
+                  statementContextJson ctx projectId declName.toString ci.type
+                declarationContexts.modify fun contexts =>
+                  contexts.insert declName statementContext
+          pure ())
+    frontendStateRef.set {
+      frontendState with
+      commandState := { commandState with infoState := { enabled := true } }
+      commands := #[]
+    }
+    finished := done
 
+  let frontendState ← frontendStateRef.get
+  let commandState := frontendState.commandState
   for message in commandState.messages.toList do
     let text ← message.toString
     if message.severity == MessageSeverity.error then
       IO.println <| Json.mkObj [
-        ("schema_version", "2"),
+        ("schema_version", toJson (3 : Nat)),
         ("record", "error"),
         ("project_id", projectId),
         ("module", moduleName),
@@ -207,17 +241,8 @@ unsafe def main (args : List String) : IO Unit := do
       ] |>.compress
 
   let env := commandState.env
-  let declarationContexts ← IO.mkRef ({} : Std.HashMap Name ContextInfo)
-  for tree in commandState.infoState.trees do
-    tree.visitM'
-      (preNode := fun _ _ _ => pure true)
-      (postNode := fun ctx _ _ => do
-        if let some declName := ctx.parentDecl? then
-          declarationContexts.modify fun contexts =>
-            if contexts.contains declName then contexts
-            else contexts.insert declName ctx
-        pure ())
   let declarationContexts ← declarationContexts.get
+
   let mut refMetadataCache : Std.HashMap Name RefMetadata := {}
   for pair in env.constants.toList do
     let name := pair.1
@@ -271,10 +296,7 @@ unsafe def main (args : List String) : IO Unit := do
           | _ => pure ()
       let typePretty ← exprPretty env ci.type
       let typeExprId := s!"expr:{projectId}:{name}:type"
-      let statementContext ←
-        match declarationContexts.get? name with
-        | some ctx => statementContextJson ctx projectId name.toString ci.type
-        | none => pure Json.null
+      let statementContext := (declarationContexts.get? name).getD Json.null
       let valuePretty ← match ci.value? (allowOpaque := true) with
         | some value => do
           let text ← exprPretty env value
@@ -293,7 +315,7 @@ unsafe def main (args : List String) : IO Unit := do
       let isPrivate := isPrivateName name
       let isAuxiliary := name.isInternal || isMatcher || Lean.isAuxRecursor env name || isEquation
       let fields : List (String × Json) := [
-        ("schema_version", toJson (2 : Nat)),
+        ("schema_version", toJson (3 : Nat)),
         ("record", "declaration"),
         ("project_id", projectId),
         ("module", moduleName),

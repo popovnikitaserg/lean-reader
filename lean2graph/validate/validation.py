@@ -129,15 +129,16 @@ def validate_graph_outputs(graphs_dir: Path) -> list[str]:
                 "schema v1 is not supported, run analyze to rebuild schema v2"
             )
             continue
-        if data["schema_version"] != 2:
+        if data["schema_version"] not in {2, 3}:
             failures.append(
                 f"{path.name}: schema v{data['schema_version']} is not supported; "
                 "run analyze to rebuild schema v2"
             )
             continue
+        active_schema = schema_name.replace(".v2.", ".v3.") if data["schema_version"] == 3 else schema_name
         failures.extend(
             f"{path.name}: {message}"
-            for message in _schema_errors(data, schema_name)
+            for message in _schema_errors(data, active_schema)
         )
     return failures
 
@@ -151,9 +152,10 @@ def validate_report_file(path: Path) -> list[str]:
         return [f"{path.name}: {exc}"]
     if not isinstance(data, dict) or type(data.get("schema_version")) is not int:
         return [f"{path.name}: schema_version must be an integer"]
+    schema_name = "validation_report.v3.json" if data.get("schema_version") == 3 else "validation_report.v2.json"
     return [
         f"{path.name}: {message}"
-        for message in _schema_errors(data, "validation_report.v2.json")
+        for message in _schema_errors(data, schema_name)
     ]
 
 
@@ -274,7 +276,10 @@ class ValidationReport:
         )
 
         data = json.loads(dag_json_path.read_text(encoding="utf-8"))
-        schema_errors = _schema_errors(data, "declaration_dag.v2.json")
+        schema_errors = _schema_errors(
+            data,
+            "declaration_dag.v3.json" if data.get("schema_version") == 3 else "declaration_dag.v2.json",
+        )
         self.add(
             "V11",
             "blocking",
@@ -517,7 +522,7 @@ class ValidationReport:
                     schema_failures.append(
                         f"{proof_file.name}:missing={','.join(missing_fields)}"
                     )
-                if data.get("schema_version") != 2:
+                if data.get("schema_version") != 3:
                     schema_failures.append(
                         f"{proof_file.name}:schema v1; needed schema v2 rebuild"
                     )
@@ -678,8 +683,13 @@ class ValidationReport:
         try:
             declaration_dag = json.loads(dag_path.read_text(encoding="utf-8"))
             declaration_ids = {node["id"] for node in declaration_dag.get("nodes", [])}
+            declaration_names = {
+                node["id"]: str(node.get("name", ""))
+                for node in declaration_dag.get("nodes", [])
+            }
         except (OSError, json.JSONDecodeError, KeyError, TypeError):
             declaration_ids = set()
+            declaration_names = {}
             reference_failures.append("declaration_dag.full.json:missing_or_invalid")
 
         output_root = graphs_dir.parent
@@ -775,15 +785,12 @@ class ValidationReport:
                     source = nodes_by_id.get(edge.get("source"), {})
                     target = nodes_by_id.get(edge.get("target"), {})
                     if edge.get("kind") == "refs":
-                        if edge.get("target") not in ids:
+                        ref_target = str(edge.get("target", ""))
+                        if ref_target not in declaration_ids:
                             reference_failures.append(f"{proof_file.name}:{edge['target']}")
-                        elif edge.get("target") not in declaration_ids:
-                            reference_failures.append(
-                                f"{proof_file.name}:{edge['target']}:not_in_declaration_dag"
-                            )
                         if source.get("kind") == "inference":
                             refs_by_inference.setdefault(edge["source"], set()).add(
-                                str(target.get("name", ""))
+                                declaration_names.get(ref_target, "")
                             )
                     if edge.get("kind") == "premise":
                         if source.get("kind") != "claim" or target.get("kind") != "inference":
@@ -800,7 +807,7 @@ class ValidationReport:
                         if source.get("kind") != "inference" or target.get("kind") != "inference":
                             semantic_failures.append(f"{proof_file.name}:invalid-next-step-endpoints")
                     elif edge.get("kind") == "refs":
-                        if source.get("kind") != "inference" or target.get("kind") != "decl":
+                        if source.get("kind") != "inference" or str(edge.get("target", "")) not in declaration_ids:
                             semantic_failures.append(f"{proof_file.name}:invalid-ref-endpoints")
 
                 for inference_id, expected_fvars in used_fvars_by_inference.items():
@@ -1033,7 +1040,7 @@ class ValidationReport:
         md_path = directory / "validation.md"
         payload = {
             "project_id": self.project_id,
-            "schema_version": 2,
+            "schema_version": 3,
             "metrics": getattr(self, "metrics", {}),
             "blocking_failures": sum(
                 check["severity"] == "blocking" and check["status"] == "failed"
@@ -1043,11 +1050,11 @@ class ValidationReport:
         }
         report_schema_errors = _schema_errors(
             payload,
-            "validation_report.v2.json",
+            "validation_report.v3.json",
         )
         if report_schema_errors:
             raise ValueError(
-                "Generated validation report does not match schema v2: "
+                "Generated validation report does not match schema v3: "
                 + "; ".join(report_schema_errors)
             )
         json_path.write_text(

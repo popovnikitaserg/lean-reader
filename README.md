@@ -28,10 +28,11 @@ lean2graph batch ./projects --out out --jobs 4
 
 Lean/Lake workspace cache не зависит от `--out` и по умолчанию хранится в
 `~/.cache/lean2graph`. Можно задать другой путь через `--cache-dir` или
-`LEAN2GRAPH_CACHE_DIR`. Для архивов и git-входов там сохраняется рабочая копия
-проекта вместе с `.lake`, поэтому зависимости Mathlib и Lake переиспользуются
-между запусками. В Docker-режиме установленный на хосте elan/toolchain также
-монтируется в контейнер.
+`LEAN2GRAPH_CACHE_DIR`. Для standalone `.lean` без Lake-проекта используется
+Lean 4.34.1, а Mathlib закрепляется на совместимой версии.
+Кэш Mathlib переиспользуется между такими workspace, если совпадают toolchain
+и revision Mathlib. Для обычных Lean/Lake-проектов используются их собственные
+`lean-toolchain` и `lake-manifest.json`.
 
 ## Установка
 
@@ -87,20 +88,25 @@ proof graphs и завершения валидации.
 
 ## Оптимизация standalone `.lean` с Mathlib
 
-Для повторного запуска одного файла используется persistent workspace:
+Для одиночного `.lean` без Lake-проекта используется persistent workspace вне
+`--out`:
 
 ```text
-out/.lean-projects/project-<hash>/
+~/.cache/lean2graph/workspaces/<project-and-dependency-key>/
 ```
 
-Lake, manifest и `.lake` этого workspace переиспользуются. По умолчанию
-полный cache downloader не запускается:
+Standalone workspace закреплён на Lean 4.34.1. Если в кэше уже есть совместимые
+Mathlib, manifest и пакеты подключаются из существующего workspace ссылками, без
+копирования нескольких гигабайт. Если совместимой Mathlib ещё нет, используется
+release `v4.34.1`; её кэш может скачаться при первой сборке. Опция `none`
+отключает явный запуск полного cache downloader, но не мешает Lake подготовить
+зависимость при первом холодном запуске:
 
 ```bash
 lean2graph analyze File.lean --out out --mathlib-cache none
 ```
 
-Опция `full` скачивает cache всех Mathlib `.olean` файлов и требует много диска:
+Опция `full` явно запускает cache downloader Mathlib:
 
 ```bash
 lean2graph analyze File.lean --out out --mathlib-cache full

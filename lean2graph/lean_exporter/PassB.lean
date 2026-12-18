@@ -5,17 +5,34 @@ import Lean.Meta
 
 open Lean Elab
 
+
+structure ExportNodeFrame where
+  nodeId : Nat
+  parentNodeId : Option Nat
+  parentTacticId : Option Nat
+  rootTacticId : Option Nat
+  siblingIndex : Nat
+  tacticRecordIndex : Option Nat := none
+  deriving Inhabited
+
+def optionNatJson : Option Nat → Json
+  | some value => toJson value
+  | none => Json.null
+
+
 def positionJson (ctx : ContextInfo) (pos : String.Pos.Raw) : Json :=
   let p := ctx.fileMap.toPosition pos
   Json.mkObj [("line", p.line), ("column", p.column)]
 
 def syntaxRangeJson (ctx : ContextInfo) (stx : Syntax) : Json :=
-  let startPos := stx.getPos?.getD 0
-  let endPos := stx.getTailPos?.getD startPos
-  Json.mkObj [
-    ("start", positionJson ctx startPos),
-    ("end", positionJson ctx endPos),
-  ]
+  match stx.getPos? with
+  | none => Json.null
+  | some startPos =>
+      let endPos := stx.getTailPos?.getD startPos
+      Json.mkObj [
+        ("start", positionJson ctx startPos),
+        ("end", positionJson ctx endPos),
+      ]
 
 def syntaxText (ctx : ContextInfo) (stx : Syntax) : IO String := do
   let fmt ← ctx.runMetaM {} (ctx.ppSyntax {} stx)
@@ -153,53 +170,86 @@ unsafe def main (args : List String) : IO Unit := do
   let (header, parserState, headerMessages) ← Parser.parseHeader inputCtx
   let (env, headerMessages) ← Elab.processHeader header {} headerMessages inputCtx
   let initialState := { Command.mkState env headerMessages {} with infoState.enabled := true }
-  let frontendState ← IO.processCommands inputCtx parserState initialState
-  let commandState := frontendState.commandState
-
-  for message in commandState.messages.toList do
-    let text ← message.toString
-    if message.severity == MessageSeverity.error then
-      IO.println <| Json.mkObj [
-        ("schema_version", "2"),
-        ("record", "error"),
-        ("project_id", projectId),
-        ("module", moduleName),
-        ("message", text),
-      ] |>.compress
-
   let ordinal ← IO.mkRef (0 : Nat)
   let tacticRecordIndex ← IO.mkRef (0 : Nat)
   let termRecordIndex ← IO.mkRef (0 : Nat)
   let seenRawExprs ← IO.mkRef ({} : Std.HashMap String Bool)
+  -- Stack is maintained by visitM': push in preNode, pop in postNode.
+  let nodeStack ← IO.mkRef (#[] : Array ExportNodeFrame)
+  -- The head is the next-child counter for the current parent.
+  let siblingCounters ← IO.mkRef ([0] : List Nat)
 
-  for tree in commandState.infoState.trees do
+  let processTree := fun (tree : InfoTree) => do
     tree.visitM'
       (preNode := fun _ info _ => do
-        let current ← ordinal.get
-        ordinal.set (current + 1)
+        let nodeId ← ordinal.get
+        ordinal.set (nodeId + 1)
+        let stack ← nodeStack.get
+        let parentNodeId := stack.back?.map (·.nodeId)
+        let mut parentTacticId : Option Nat := none
+        for frame in stack.reverse do
+          if let some tacticId := frame.tacticRecordIndex then
+            parentTacticId := some tacticId
+            break
+        let tacticRecordIndex? ←
+          match info with
+          | .ofTacticInfo _ => do
+              let index ← tacticRecordIndex.get
+              tacticRecordIndex.set (index + 1)
+              pure (some index)
+          | _ => pure none
+        let inheritedRoot := stack.back?.bind (·.rootTacticId)
+        let rootTacticId :=
+          match tacticRecordIndex? with
+          | some tacticId => some (inheritedRoot.getD tacticId)
+          | none => inheritedRoot
+        let counters ← siblingCounters.get
+        let siblingIndex := counters.headD 0
+        siblingCounters.set ((siblingIndex + 1) :: counters.drop 1)
+        siblingCounters.modify (fun xs => 0 :: xs)
+        nodeStack.modify (fun xs => xs.push {
+          nodeId := nodeId
+          parentNodeId := parentNodeId
+          parentTacticId := parentTacticId
+          rootTacticId := rootTacticId
+          siblingIndex := siblingIndex
+          tacticRecordIndex := tacticRecordIndex?
+        })
         pure true)
       (postNode := fun ctx info _ => do
-        let current ← ordinal.get
+        let frames ← nodeStack.get
+        let frame ← match frames.back? with
+          | some frame => pure frame
+          | none => throw <| IO.userError "PassB: InfoTree visitor stack underflow"
+        let current := frame.nodeId
         match info with
         | .ofTacticInfo tactic =>
-            let recordIndex ← tacticRecordIndex.get
-            tacticRecordIndex.set (recordIndex + 1)
+            let recordIndex := frame.tacticRecordIndex.getD 0
             let tacticText ← syntaxText ctx tactic.stx
             let synthetic := !tactic.stx.getHeadInfo matches .original ..
             let declName := ctx.parentDecl?.map toString |>.getD "unknown"
             let mut assignments : Array Json := #[]
+            let mut tacticUsedFVars : Array Json := #[]
+            let mut tacticUsedFVarIds : Array FVarId := #[]
+            let mut tacticUsedConsts : Array Name := #[]
             for mvarId in tactic.goalsBefore do
               match tactic.mctxAfter.getExprAssignmentCore? mvarId with
               | some expr =>
                   let goalDecl? := tactic.mctxBefore.findDecl? mvarId
                   let lctx := goalDecl?.map (·.lctx) |>.getD {}
-                  let expr ← ctx.runMetaM lctx
-                    (Lean.Meta.withMCtx tactic.mctxAfter (Lean.instantiateMVars expr))
+                  -- Keep the direct assignment as a fragment. Fully instantiating
+                  -- it would inline proofs of nested goals into the parent tactic.
                   let pretty ← exprText ctx lctx tactic.mctxAfter expr
                   let (fvarIds, constNames) := collectExprSymbols expr
                   let mut usedFVars : Array Json := #[]
                   for fvarId in fvarIds do
                     usedFVars := usedFVars.push (usedFVarJson lctx fvarId)
+                    if !tacticUsedFVarIds.contains fvarId then
+                      tacticUsedFVarIds := tacticUsedFVarIds.push fvarId
+                      tacticUsedFVars := tacticUsedFVars.push (usedFVarJson lctx fvarId)
+                  for constName in constNames do
+                    if !tacticUsedConsts.contains constName then
+                      tacticUsedConsts := tacticUsedConsts.push constName
                   assignments := assignments.push <| Json.mkObj [
                     ("mvar_id", mvarId.name.toString),
                     ("kind", "direct"),
@@ -230,17 +280,23 @@ unsafe def main (args : List String) : IO Unit := do
             for mvarId in tactic.goalsAfter do
               goalsAfter := goalsAfter.push
                 (← goalStateJson ctx projectId declName tactic.mctxAfter seenRawExprs mvarId)
-            let allUsedConsts := assignments.foldl
-              (fun result assignment =>
-                match assignment.getObjValAs? (Array Json) "used_consts" with
-                | .ok values => result ++ values
-                | .error _ => result)
-              (#[] : Array Json)
             IO.println <| Json.mkObj [
-              ("schema_version", "2"),
+              ("schema_version", toJson (3 : Nat)),
               ("record", "tactic"),
               ("project_id", projectId),
               ("module", moduleName),
+              ("node_id", toJson (frame.nodeId : Nat)),
+              ("parent_node_id", optionNatJson frame.parentNodeId),
+              ("parent_tactic_id", optionNatJson frame.parentTacticId),
+              ("root_tactic_id", optionNatJson frame.rootTacticId),
+              ("is_root_tactic", Json.bool frame.parentTacticId.isNone),
+              ("command_index", toJson (recordIndex : Nat)),
+              ("sibling_index", toJson (frame.siblingIndex : Nat)),
+              ("decl_name", declName),
+              ("source_text", Json.str tacticText),
+              ("tactic_text_pretty", Json.str tacticText),
+              ("live", if assignments.isEmpty then Json.str "unknown" else Json.str "true"),
+              ("live_reason", if assignments.isEmpty then Json.str "no_assignment_available" else Json.str "assignment_present"),
               ("record_index", recordIndex),
               ("ordinal", current),
               ("syntax_kind", tactic.stx.getKind.toString),
@@ -251,8 +307,8 @@ unsafe def main (args : List String) : IO Unit := do
               ("goals_before", Json.arr goalsBefore),
               ("goals_after", Json.arr goalsAfter),
               ("assignments", Json.arr assignments),
-              ("used_fvars", Json.arr #[]),
-              ("used_consts", Json.arr allUsedConsts),
+              ("used_fvars", Json.arr tacticUsedFVars),
+              ("used_consts", Json.arr (tacticUsedConsts.map fun name => Json.str name.toString)),
             ] |>.compress
         | .ofTermInfo term =>
             let recordIndex ← termRecordIndex.get
@@ -275,14 +331,38 @@ unsafe def main (args : List String) : IO Unit := do
                   )
               | none => pure ("<none>", Json.null, Json.null)
             IO.println <| Json.mkObj [
-              ("schema_version", "2"),
+              ("schema_version", toJson (3 : Nat)),
               ("record", "term"),
               ("project_id", projectId),
               ("module", moduleName),
+              ("node_id", toJson (frame.nodeId : Nat)),
+              ("parent_node_id", optionNatJson frame.parentNodeId),
+              ("parent_tactic_id", optionNatJson frame.parentTacticId),
+              ("root_tactic_id", optionNatJson frame.rootTacticId),
+              ("command_index", toJson (recordIndex : Nat)),
+              ("sibling_index", toJson (frame.siblingIndex : Nat)),
+              ("decl_name", declName),
               ("record_index", recordIndex),
               ("ordinal", current),
               ("syntax_kind", term.stx.getKind.toString),
               ("term_text", term.stx.prettyPrint.pretty),
+              ("ident_ref",
+                if term.stx.isIdent then
+                  Json.mkObj [
+                    ("ident_text", term.stx.getId.toString),
+                    ("resolved_const",
+                      match term.expr.getAppFn with
+                      | .const name _ => Json.str name.toString
+                      | _ => Json.null),
+                    ("resolved_fvar",
+                      match term.expr with
+                      | .fvar fvarId => Json.str fvarId.name.toString
+                      | _ => Json.null),
+                    ("range", syntaxRangeJson ctx term.stx),
+                    ("parent_tactic_id", optionNatJson frame.parentTacticId),
+                    ("in_simp_args", Json.null),
+                  ]
+                else Json.null),
               ("expr_pretty", exprPretty),
               ("expr_id", rawExprId projectId declName s!"term-{recordIndex}" term.expr),
               ("expr_raw", exprRaw),
@@ -296,15 +376,57 @@ unsafe def main (args : List String) : IO Unit := do
               ("is_binder", Json.bool term.isBinder),
             ] |>.compress
         | .ofMacroExpansionInfo macroInfo =>
+            let macroDeclName := ctx.parentDecl?.map toString |>.getD "unknown"
             IO.println <| Json.mkObj [
-              ("schema_version", "2"),
+              ("schema_version", toJson (3 : Nat)),
               ("record", "macro"),
               ("project_id", projectId),
               ("module", moduleName),
+              ("node_id", toJson (frame.nodeId : Nat)),
+              ("parent_node_id", optionNatJson frame.parentNodeId),
+              ("parent_tactic_id", optionNatJson frame.parentTacticId),
+              ("root_tactic_id", optionNatJson frame.rootTacticId),
+              ("command_index", toJson (0 : Nat)),
+              ("sibling_index", toJson (frame.siblingIndex : Nat)),
+              ("decl_name", macroDeclName),
               ("ordinal", current),
               ("syntax_kind", macroInfo.stx.getKind.toString),
               ("output_kind", macroInfo.output.getKind.toString),
               ("range", syntaxRangeJson ctx macroInfo.stx),
               ("synthetic_syntax", Json.bool (!macroInfo.stx.getHeadInfo matches .original ..)),
             ] |>.compress
-        | _ => pure ())
+        | _ => pure ()
+        nodeStack.set frames.pop
+        siblingCounters.modify (fun xs => xs.drop 1))
+
+  let frontendContext : Frontend.Context := { inputCtx := inputCtx }
+  let frontendStateRef ← IO.mkRef ({
+    commandState := initialState
+    parserState := parserState
+    cmdPos := parserState.pos
+  } : Frontend.State)
+  let mut finished := false
+  while !finished do
+    let done ← Frontend.processCommand.run frontendContext frontendStateRef
+    let frontendState ← frontendStateRef.get
+    let commandState := frontendState.commandState
+    for tree in commandState.infoState.trees do
+      processTree tree
+    frontendStateRef.set {
+      frontendState with
+      commandState := { commandState with infoState := { enabled := true } }
+      commands := #[]
+    }
+    finished := done
+
+  let frontendState ← frontendStateRef.get
+  for message in frontendState.commandState.messages.toList do
+    let text ← message.toString
+    if message.severity == MessageSeverity.error then
+      IO.println <| Json.mkObj [
+        ("schema_version", toJson (3 : Nat)),
+        ("record", "error"),
+        ("project_id", projectId),
+        ("module", moduleName),
+        ("message", text),
+      ] |>.compress

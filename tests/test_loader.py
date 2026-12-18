@@ -46,6 +46,17 @@ def test_legacy_synthetic_project_regenerates_default_target(
     assert "@[default_target]" in lakefile
     assert "roots := #[`finite_fiber]" in lakefile
     assert "require mathlib from git" in lakefile
+    assert "@ \"v4.34.1\"" not in lakefile
+
+    assert ProjectLoader().create_synthetic_project(
+        tmp_path,
+        mathlib_revision="v4.34.1",
+    )
+    lakefile = (tmp_path / "lakefile.lean").read_text(encoding="utf-8")
+    assert (
+        'require mathlib from git\n'
+        '  "https://github.com/leanprover-community/mathlib4.git" @ "v4.34.1"'
+    ) in lakefile
 
 
 @pytest.mark.skipif(

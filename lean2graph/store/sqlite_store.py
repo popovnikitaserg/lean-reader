@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 RAW_EXPRESSION_FIELDS = {
     "expr_raw",
     "target_expr_raw",
@@ -109,7 +109,26 @@ class RawStore:
                 is_auto_generated INTEGER NOT NULL DEFAULT 0,
                 folded_into TEXT,
                 aux_claims_json TEXT NOT NULL DEFAULT '[]',
-                statement_context_json TEXT NOT NULL DEFAULT '{}'
+                statement_context_json TEXT NOT NULL DEFAULT '{}',
+                aux_parent TEXT,
+                aux_kind TEXT,
+                axioms_direct_json TEXT NOT NULL DEFAULT '[]',
+                axioms_transitive_json TEXT NOT NULL DEFAULT '[]',
+                has_sorry INTEGER NOT NULL DEFAULT 0,
+                uses_native_decide INTEGER NOT NULL DEFAULT 0,
+                nonstandard_axioms_json TEXT NOT NULL DEFAULT '[]',
+                axiom_witness_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE IF NOT EXISTS warning (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                module TEXT NOT NULL,
+                declaration_name TEXT,
+                text TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                range_json TEXT,
+                schema_version TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS decl_axiom (
                 project_id TEXT NOT NULL,
@@ -195,6 +214,14 @@ class RawStore:
             "folded_into": "TEXT",
             "aux_claims_json": "TEXT NOT NULL DEFAULT '[]'",
             "statement_context_json": "TEXT NOT NULL DEFAULT '{}'",
+            "aux_parent": "TEXT",
+            "aux_kind": "TEXT",
+            "axioms_direct_json": "TEXT NOT NULL DEFAULT '[]'",
+            "axioms_transitive_json": "TEXT NOT NULL DEFAULT '[]'",
+            "has_sorry": "INTEGER NOT NULL DEFAULT 0",
+            "uses_native_decide": "INTEGER NOT NULL DEFAULT 0",
+            "nonstandard_axioms_json": "TEXT NOT NULL DEFAULT '[]'",
+            "axiom_witness_json": "TEXT NOT NULL DEFAULT '[]'",
         }
         for column, definition in migrations.items():
             if column not in declaration_columns:
@@ -273,6 +300,31 @@ class RawStore:
                 record.get("folded_into"),
                 json.dumps(record.get("aux_claims", []), ensure_ascii=False, sort_keys=True),
                 json.dumps(record.get("statement_context") or {}, ensure_ascii=False, sort_keys=True),
+            ),
+        )
+        self.connection.execute(
+            """
+            UPDATE declaration SET
+                aux_parent = ?,
+                aux_kind = ?,
+                axioms_direct_json = ?,
+                axioms_transitive_json = ?,
+                has_sorry = ?,
+                uses_native_decide = ?,
+                nonstandard_axioms_json = ?,
+                axiom_witness_json = ?
+            WHERE id = ?
+            """,
+            (
+                record.get("aux_parent"),
+                record.get("aux_kind"),
+                json.dumps(record.get("axioms_direct", []), ensure_ascii=False, sort_keys=True),
+                json.dumps(record.get("axioms_transitive", record.get("axioms", [])), ensure_ascii=False, sort_keys=True),
+                int(record.get("has_sorry", "sorryAx" in record.get("axioms_transitive", record.get("axioms", [])))),
+                int(record.get("uses_native_decide", False)),
+                json.dumps(record.get("nonstandard_axioms", []), ensure_ascii=False, sort_keys=True),
+                json.dumps(record.get("axiom_witness", []), ensure_ascii=False, sort_keys=True),
+                decl_id,
             ),
         )
         if record.get("type_expr_id") and record.get("type_expr_raw"):
@@ -404,6 +456,35 @@ class RawStore:
         self.connection.execute(
             "INSERT INTO error(project_id, scope, name, message, origin, schema_version) VALUES (?, ?, ?, ?, ?, ?)",
             (project_id, scope, name, message, "lean_env", SCHEMA_VERSION),
+        )
+        self.connection.commit()
+
+    def put_warning(
+        self,
+        project_id: str,
+        module: str,
+        declaration_name: str | None,
+        text: str,
+        severity: str,
+        kind: str,
+        range: dict | None,
+    ) -> None:
+        self.connection.execute(
+            """
+            INSERT INTO warning (
+                project_id, module, declaration_name, text, severity, kind, range_json, schema_version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                project_id,
+                module,
+                declaration_name,
+                text,
+                severity,
+                kind,
+                json.dumps(range, sort_keys=True) if range else None,
+                SCHEMA_VERSION,
+            ),
         )
         self.connection.commit()
 

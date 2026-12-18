@@ -14,7 +14,11 @@ from typing import Annotated
 import typer
 
 from lean2graph.build.build import ProjectBuilder
-from lean2graph.loader.loader import LoaderError, ProjectLoader
+from lean2graph.loader.loader import (
+    DEFAULT_MATHLIB_REVISION,
+    LoaderError,
+    ProjectLoader,
+)
 from lean2graph.store.sqlite_store import RawStore
 from lean2graph.extract.pass_a import PassAExtractor
 from lean2graph.extract.pass_b import PassBExtractor
@@ -33,6 +37,8 @@ from lean2graph.logging_utils import configure_logging, log_event
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
 
+DEFAULT_STANDALONE_TOOLCHAIN = "leanprover/lean4:v4.34.1"
+
 
 def _default_cache_dir() -> Path:
     configured = os.environ.get("LEAN2GRAPH_CACHE_DIR")
@@ -40,6 +46,121 @@ def _default_cache_dir() -> Path:
         return Path(configured).expanduser()
     xdg_cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     return xdg_cache / "lean2graph"
+
+
+def _mathlib_manifest_entry(manifest_path: Path) -> str | None:
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    packages = manifest.get("packages", manifest.get("packagesFlat", []))
+    if not isinstance(packages, list):
+        return None
+    for package in packages:
+        if not isinstance(package, dict) or package.get("name") != "mathlib":
+            continue
+        revision = package.get("rev")
+        if not isinstance(revision, str) or not revision:
+            return None
+        return revision
+    return None
+
+
+def _cached_mathlib_workspace(
+    cache_dir: Path,
+    toolchain: str,
+) -> tuple[Path, str] | None:
+    workspaces = cache_dir / "workspaces"
+    if not workspaces.is_dir():
+        return None
+    for candidate in sorted(workspaces.glob("project-*")):
+        if not candidate.is_dir():
+            continue
+        try:
+            if (candidate / "lean-toolchain").read_text(encoding="utf-8").strip() != toolchain:
+                continue
+        except OSError:
+            continue
+        packages_dir = candidate / ".lake" / "packages"
+        mathlib_olean = (
+            packages_dir
+            / "mathlib"
+            / ".lake"
+            / "build"
+            / "lib"
+            / "lean"
+            / "Mathlib.olean"
+        )
+        manifest_path = candidate / "lake-manifest.json"
+        mathlib_entry = _mathlib_manifest_entry(manifest_path)
+        if mathlib_entry is None or not mathlib_olean.is_file():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        packages = manifest.get("packages", manifest.get("packagesFlat", []))
+        if not isinstance(packages, list) or not all(
+            isinstance(package, dict)
+            and isinstance(package.get("name"), str)
+            and (packages_dir / package["name"]).is_dir()
+            for package in packages
+        ):
+            continue
+        return candidate, mathlib_entry
+    return None
+
+
+def _reuse_mathlib_workspace(
+    workspace: Path,
+    cached_workspace: Path,
+    mathlib_revision: str,
+) -> bool:
+    source_packages = cached_workspace / ".lake" / "packages"
+    target_packages = workspace / ".lake" / "packages"
+    source_manifest = cached_workspace / "lake-manifest.json"
+    target_manifest = workspace / "lake-manifest.json"
+    cached_entry = _mathlib_manifest_entry(source_manifest)
+    if cached_entry != mathlib_revision:
+        return False
+
+    current_entry = (
+        _mathlib_manifest_entry(target_manifest)
+        if target_manifest.is_file()
+        else None
+    )
+    if current_entry is not None and current_entry != mathlib_revision:
+        return False
+
+    if target_packages.is_symlink():
+        if target_packages.resolve() == source_packages.resolve():
+            return True
+        return False
+    if target_packages.exists():
+        if not target_packages.is_dir() or any(target_packages.iterdir()):
+            return False
+        target_packages.rmdir()
+
+    target_packages.parent.mkdir(parents=True, exist_ok=True)
+    if not target_manifest.exists():
+        shutil.copy2(source_manifest, target_manifest)
+    target_packages.symlink_to(source_packages.resolve(), target_is_directory=True)
+    return True
+
+
+def _standalone_workspace_path(
+    cache_dir: Path,
+    project_id: str,
+    source_name: str,
+    toolchain: str,
+    mathlib_revision: str | None,
+) -> Path:
+    key = hashlib.sha256(
+        "\0".join(
+            (source_name, toolchain, mathlib_revision or "core-only")
+        ).encode("utf-8")
+    ).hexdigest()[:12]
+    return cache_dir / "workspaces" / f"{project_id}-{key}"
 
 
 def _cache_workspace(source: Path, cache_dir: Path, project_id: str) -> Path:
@@ -87,7 +208,7 @@ def _write_manifest(out: Path, loaded, result, project_id: str, params: dict) ->
         except OSError:
             continue
     manifest = {
-        "schema_version": 2,
+        "schema_version": 3,
         "project_id": project_id,
         "input_kind": loaded.input_kind,
         "source": loaded.source,
@@ -165,24 +286,78 @@ def _analyze_one(
                 f"Insufficient free disk space: {available_gb:.1f} GB available, "
                 f"{required_free_gb:.1f} GB required"
             )
+        cached_mathlib: tuple[Path, str] | None = None
+        mathlib_revision: str | None = DEFAULT_MATHLIB_REVISION
         if loaded.input_kind == "lean_file":
             source_path = Path(loaded.source)
             source_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()[:16]
             project_id = f"project-{source_hash}"
-            workspace = (cache_root / "workspaces" / project_id).resolve()
+            source_text = source_path.read_text(encoding="utf-8", errors="replace")
+            uses_mathlib = (
+                "import Mathlib" in source_text
+                or "\nopen scoped Mathlib" in source_text
+            )
+            if uses_mathlib:
+                cached_mathlib = _cached_mathlib_workspace(
+                    cache_root,
+                    DEFAULT_STANDALONE_TOOLCHAIN,
+                )
+                mathlib_revision = (
+                    cached_mathlib[1]
+                    if cached_mathlib
+                    else DEFAULT_MATHLIB_REVISION
+                )
+                mathlib_input_revision = mathlib_revision
+            else:
+                mathlib_revision = None
+                mathlib_input_revision = None
+            workspace = _standalone_workspace_path(
+                cache_root,
+                project_id,
+                source_path.name,
+                DEFAULT_STANDALONE_TOOLCHAIN,
+                mathlib_revision,
+            ).resolve()
             workspace.mkdir(parents=True, exist_ok=True)
-            legacy_workspace = _legacy_workspace(out, project_id)
-            if not any(workspace.iterdir()) and legacy_workspace:
-                shutil.copytree(legacy_workspace, workspace, dirs_exist_ok=True)
+            toolchain_path = workspace / "lean-toolchain"
+            if toolchain_path.is_file():
+                existing_toolchain = toolchain_path.read_text(encoding="utf-8").strip()
+                if existing_toolchain != DEFAULT_STANDALONE_TOOLCHAIN:
+                    raise LoaderError(
+                        "Cached standalone workspace has unexpected toolchain: "
+                        f"{existing_toolchain}"
+                    )
+            else:
+                toolchain_path.write_text(
+                    DEFAULT_STANDALONE_TOOLCHAIN + "\n",
+                    encoding="utf-8",
+                )
             target = workspace / source_path.name
             shutil.copy2(source_path, target)
             loaded.root = workspace
+            synthetic = loader.create_synthetic_project(
+                loaded.root,
+                mathlib_revision=mathlib_input_revision,
+            )
+            if synthetic and cached_mathlib is not None:
+                reused = _reuse_mathlib_workspace(
+                    workspace,
+                    cached_mathlib[0],
+                    cached_mathlib[1],
+                )
+                log_event(
+                    "mathlib_cache_reused" if reused else "mathlib_cache_reuse_skipped",
+                    toolchain=DEFAULT_STANDALONE_TOOLCHAIN,
+                    revision=cached_mathlib[1],
+                    workspace=str(cached_mathlib[0]),
+                )
             log_event(
                 "lean_file_workspace_reused",
                 project_id=project_id,
                 workspace=str(workspace),
             )
-        synthetic = loader.create_synthetic_project(loaded.root)
+        else:
+            synthetic = loader.create_synthetic_project(loaded.root)
         log_event("project_root_ready", root=str(loaded.root), synthetic=synthetic)
         if synthetic:
             lean_sources = "\n".join(
@@ -193,7 +368,10 @@ def _analyze_one(
             if "import Mathlib" in lean_sources:
                 log_event(
                     "synthetic_mathlib_dependency",
-                    detail="Lake must fetch and materialize Mathlib; this can take a long time",
+                    detail=(
+                        "Mathlib is pinned for standalone inputs; Lake reuses "
+                        "compatible local packages when available"
+                    ),
                 )
         if loaded.input_kind != "lean_file":
             project_id = loader.project_id(loaded.root)
@@ -244,7 +422,7 @@ def _analyze_one(
                 "resume": resume,
                 "only_module": only_module,
                 "only_decl": only_decl,
-                "schema_version": 2,
+                "schema_version": 3,
                 "cache_dir": str(cache_root),
                 "keep_aux": keep_aux,
             },
@@ -268,6 +446,10 @@ def _analyze_one(
             cache_hits: list[str] = []
             with RawStore(project_dir / "raw" / "facts.sqlite") as store:
                 store.put_project(project_id, result.status, json.loads(manifest.read_text()))
+                previous_error_id = store.connection.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM error WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()[0]
                 exporter = Path(__file__).resolve().parent / "lean_exporter" / "PassA.lean"
                 cache_store = ModuleCache(cache_root / "module-cache.sqlite")
                 try:
@@ -285,6 +467,28 @@ def _analyze_one(
                     )
                 finally:
                     cache_store.close()
+                pass_a_error = store.connection.execute(
+                    """
+                    SELECT name, message
+                    FROM error
+                    WHERE project_id = ? AND scope = 'module' AND id > ?
+                    ORDER BY id
+                    LIMIT 1
+                    """,
+                    (project_id, previous_error_id),
+                ).fetchone()
+                if pass_a_error is not None:
+                    module, message = pass_a_error
+                    log_event(
+                        "pass_a_stage_failed",
+                        project_id=project_id,
+                        module=module,
+                        message=message[-4000:],
+                    )
+                    raise LoaderError(
+                        f"Pass A failed for module {module}; see "
+                        f"{project_dir / 'reports' / 'execution.log'}"
+                    )
                 pass_b_exporter = Path(__file__).resolve().parent / "lean_exporter" / "PassB.lean"
                 cache_store = ModuleCache(cache_root / "module-cache.sqlite")
                 try:

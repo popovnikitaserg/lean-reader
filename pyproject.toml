@@ -25,4 +25,4 @@ lean2graph = "lean2graph.cli:app"
 include = ["lean2graph*"]
 
 [tool.setuptools.package-data]
-lean2graph = ["config/*.yaml", "schemas/*.v2.json"]
+lean2graph = ["config/*.yaml", "schemas/*.v2.json", "schemas/*.v3.json"]

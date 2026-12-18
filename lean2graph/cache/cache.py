@@ -8,8 +8,8 @@ from pathlib import Path
 
 
 class ModuleCache:
-    SCHEMA_VERSION = "m7-1"
-    STREAM_SCHEMA_VERSION = "pass-b-stream-v1"
+    SCHEMA_VERSION = "m8-1"
+    STREAM_SCHEMA_VERSION = "pass-b-stream-v3"
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -57,11 +57,20 @@ class ModuleCache:
         toolchain: str | None,
         exporter: Path,
         pass_name: str,
+        dependency_files: Iterable[Path] | None = None,
+        lake_manifest: Path | None = None,
     ) -> str:
         digest = hashlib.sha256()
         digest.update(source.read_bytes())
         digest.update((toolchain or "none").encode("utf-8"))
         digest.update(exporter.read_bytes())
+        for dependency in sorted(dependency_files or (), key=lambda path: str(path)):
+            if dependency.is_file():
+                digest.update(str(dependency).encode("utf-8"))
+                digest.update(dependency.read_bytes())
+        if lake_manifest is not None and lake_manifest.is_file():
+            digest.update(b"lake-manifest:")
+            digest.update(lake_manifest.read_bytes())
         digest.update(self.SCHEMA_VERSION.encode("ascii"))
         digest.update(pass_name.encode("utf-8"))
         if pass_name == "pass_b":
@@ -113,6 +122,14 @@ class ModuleCache:
     def complete_stream(self, key: str) -> None:
         self.connection.execute(
             "UPDATE module_cache_stream SET complete = 1 WHERE key = ?",
+            (key,),
+        )
+        self.connection.commit()
+
+    def abort_stream(self, key: str) -> None:
+        self.connection.execute("DELETE FROM module_cache_record WHERE key = ?", (key,))
+        self.connection.execute(
+            "UPDATE module_cache_stream SET complete = 0 WHERE key = ?",
             (key,),
         )
         self.connection.commit()

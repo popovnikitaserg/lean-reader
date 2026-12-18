@@ -74,7 +74,7 @@ class DeclarationDAG:
         self.graph = nx.MultiDiGraph()
         self.graph.graph["project_id"] = project_id
         self.graph.graph["edge_convention"] = "dependent -> dependency"
-        self.graph.graph["schema_version"] = 2
+        self.graph.graph["schema_version"] = 3
         self.folded_into: dict[str, str] = {}
         self.aux_claims: dict[str, list[dict]] = {}
 
@@ -438,7 +438,7 @@ class DeclarationDAG:
             "directed": True,
             "project_id": self.project_id,
             "edge_convention": "dependent -> dependency",
-            "schema_version": 2,
+            "schema_version": 3,
             "profile": "full",
             "nodes": full_nodes,
             "edges": full_edges,
@@ -492,7 +492,7 @@ class DeclarationDAG:
                     "directed": True,
                     "project_id": self.project_id,
                     "edge_convention": "dependent -> dependency",
-                    "schema_version": 2,
+                    "schema_version": 3,
                     "profile": "narrative",
                     "nodes": [
                         {"id": node, **dict(attrs)}
@@ -539,7 +539,7 @@ def write_import_graph(root: Path, project_id: str, directory: Path) -> tuple[Pa
             {
                 "directed": True,
                 "project_id": project_id,
-                "schema_version": 2,
+                "schema_version": 3,
                 "nodes": [{"id": node, **dict(data)} for node, data in graph.nodes(data=True)],
                 "edges": [
                     {"source": source, "target": target, **dict(data)}

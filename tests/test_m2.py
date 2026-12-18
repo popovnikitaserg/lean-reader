@@ -2,6 +2,7 @@ from pathlib import Path
 import json
 import shutil
 import sqlite3
+import subprocess
 
 import pytest
 import networkx as nx
@@ -412,3 +413,53 @@ def test_pass_a_exporter_fixture(tmp_path: Path) -> None:
             ("have_exact",),
         ).fetchone()[0]
     assert json.loads(context_json)["goal_pretty"] == "p ∧ q"
+
+
+def test_pass_a_streams_exporter_output_to_temporary_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lean2graph.extract.pass_a import PassAExtractor
+
+    root = tmp_path / "project"
+    root.mkdir()
+    source = root / "Main.lean"
+    source.write_text("theorem example : True := True.intro\n", encoding="utf-8")
+    exporter = tmp_path / "PassA.lean"
+    exporter.write_text("-- test exporter\n", encoding="utf-8")
+    record = {
+        "record": "declaration",
+        "name": "Main.example",
+        "kind": "theorem",
+        "type_pretty": "True",
+    }
+
+    def fake_run(command: list[str], **kwargs) -> subprocess.CompletedProcess:
+        stdout = kwargs["stdout"]
+        assert hasattr(stdout, "write")
+        assert "capture_output" not in kwargs
+        stdout.write(json.dumps(record).encode("utf-8") + b"\n")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("lean2graph.extract.pass_a.subprocess.run", fake_run)
+
+    with RawStore(tmp_path / "facts.sqlite") as store:
+        records = PassAExtractor(exporter).run(
+            root=root,
+            project_id="project-test",
+            store=store,
+        )
+        stored = store.connection.execute(
+            "SELECT name FROM declaration WHERE project_id = ?",
+            ("project-test",),
+        ).fetchone()
+
+    assert len(records) == 1
+    assert records[0]["record"] == record["record"]
+    assert records[0]["name"] == record["name"]
+    assert records[0]["kind"] == record["kind"]
+    assert records[0]["axioms"] == []
+    assert records[0]["const_refs"] == []
+    assert "axioms_direct" in records[0]
+    assert "axioms_transitive" in records[0]
+    assert stored["name"] == "Main.example"

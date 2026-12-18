@@ -204,7 +204,7 @@ class ProofClaimGraph:
             project_id=project_id,
             decl_name=decl_name,
             edge_convention="claim -> inference -> claim",
-            schema_version=2,
+            schema_version=3,
         )
 
     def classify_tactic(self, text: str, syntax_kind: str) -> tuple[str, str]:
@@ -772,7 +772,21 @@ class ProofClaimGraph:
                             project=is_project,
                             external=not is_project,
                         )
-                    self.graph.add_edge(child_id, ref_id, kind="refs")
+                    ident_refs = payload.get("ident_refs", [])
+                    authored_names = {
+                        item.get("resolved_const")
+                        for item in ident_refs
+                        if isinstance(item, dict)
+                    }
+                    tactic_text = str(payload.get("tactic_text") or "")
+                    provenance = (
+                        "authored"
+                        if const["name"] in authored_names
+                        else "automation_default"
+                        if any(name in tactic_text for name in ("simp", "rw", "omega", "norm_cast", "push_cast"))
+                        else "elaborated"
+                    )
+                    self.graph.add_edge(child_id, ref_id, kind="refs", provenance=provenance)
 
             return claim_ids, all_complete
 
@@ -1145,7 +1159,14 @@ class ProofClaimGraph:
                         project=is_project,
                         external=not is_project,
                     )
-                self.graph.add_edge(inference_id, ref_id, kind="refs")
+                ident_refs = payload.get("ident_refs", []) if isinstance(payload, dict) else []
+                authored_names = {
+                    item.get("resolved_const")
+                    for item in ident_refs
+                    if isinstance(item, dict)
+                }
+                provenance = "authored" if const["name"] in authored_names else "elaborated"
+                self.graph.add_edge(inference_id, ref_id, kind="refs", provenance=provenance)
 
             if parent_inference and self.graph.has_node(parent_inference):
                 self.graph.add_edge(parent_inference, inference_id, kind="contains")
@@ -1258,9 +1279,13 @@ class ProofClaimGraph:
             "directed": True,
             "project_id": self.project_id,
             "decl_name": self.decl_name,
-            "schema_version": 2,
+            "schema_version": 3,
             "edge_convention": "claim -> inference -> claim",
-            "nodes": [{"id": node, **dict(attrs)} for node, attrs in self.graph.nodes(data=True)],
+            "nodes": [
+                {"id": node, **dict(attrs)}
+                for node, attrs in self.graph.nodes(data=True)
+                if attrs.get("kind") in {"claim", "inference"}
+            ],
             "edges": [
                 {"source": source, "target": target, **dict(attrs)}
                 for source, target, attrs in self.graph.edges(data=True)

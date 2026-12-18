@@ -6,7 +6,15 @@ import sqlite3
 import pytest
 from typer.testing import CliRunner
 
-from lean2graph.cli import _cache_workspace, _legacy_workspace, _write_manifest
+from lean2graph.cli import (
+    DEFAULT_STANDALONE_TOOLCHAIN,
+    _cache_workspace,
+    _cached_mathlib_workspace,
+    _legacy_workspace,
+    _reuse_mathlib_workspace,
+    _standalone_workspace_path,
+    _write_manifest,
+)
 from lean2graph.cli import app
 from lean2graph.build.build import BuildResult
 from lean2graph.loader.loader import LoadedInput
@@ -55,6 +63,95 @@ def test_cache_workspace_preserves_lake_downloads(tmp_path: Path) -> None:
 
     assert second_workspace == workspace
     assert lakefile.read_text(encoding="utf-8") == "cached"
+
+
+def test_standalone_workspace_key_includes_toolchain_and_mathlib_revision(
+    tmp_path: Path,
+) -> None:
+    base = _standalone_workspace_path(
+        tmp_path,
+        "project-test",
+        "Main.lean",
+        DEFAULT_STANDALONE_TOOLCHAIN,
+        "mathlib-rev-a",
+    )
+    changed_revision = _standalone_workspace_path(
+        tmp_path,
+        "project-test",
+        "Main.lean",
+        DEFAULT_STANDALONE_TOOLCHAIN,
+        "mathlib-rev-b",
+    )
+    changed_toolchain = _standalone_workspace_path(
+        tmp_path,
+        "project-test",
+        "Main.lean",
+        "leanprover/lean4:v4.37.0-rc2",
+        "mathlib-rev-a",
+    )
+
+    assert base != changed_revision
+    assert base != changed_toolchain
+
+
+def test_cached_mathlib_workspace_reuses_matching_toolchain_packages(
+    tmp_path: Path,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    cached_workspace = cache_dir / "workspaces" / "project-cached"
+    mathlib_build = (
+        cached_workspace
+        / ".lake"
+        / "packages"
+        / "mathlib"
+        / ".lake"
+        / "build"
+        / "lib"
+        / "lean"
+    )
+    mathlib_build.mkdir(parents=True)
+    (mathlib_build / "Mathlib.olean").write_bytes(b"cached")
+    (cached_workspace / ".lake" / "packages" / "batteries").mkdir()
+    (cached_workspace / "lean-toolchain").write_text(
+        DEFAULT_STANDALONE_TOOLCHAIN + "\n",
+        encoding="utf-8",
+    )
+    manifest = {
+        "packages": [
+            {
+                "name": "mathlib",
+                "rev": "mathlib-rev",
+                "inputRev": "v4.34.1",
+            },
+            {"name": "batteries", "rev": "batteries-rev"},
+        ]
+    }
+    (cached_workspace / "lake-manifest.json").write_text(
+        json.dumps(manifest),
+        encoding="utf-8",
+    )
+    (cache_dir / "workspaces" / "project-rc").mkdir()
+    (cache_dir / "workspaces" / "project-rc" / "lean-toolchain").write_text(
+        "leanprover/lean4:v4.37.0-rc2\n",
+        encoding="utf-8",
+    )
+
+    cached = _cached_mathlib_workspace(cache_dir, DEFAULT_STANDALONE_TOOLCHAIN)
+    target_workspace = cache_dir / "workspaces" / "project-new"
+    target_workspace.mkdir()
+
+    assert cached == (cached_workspace, "mathlib-rev")
+    assert _reuse_mathlib_workspace(
+        target_workspace,
+        cached_workspace,
+        "mathlib-rev",
+    )
+    target_packages = target_workspace / ".lake" / "packages"
+    assert target_packages.is_symlink()
+    assert target_packages.resolve() == (
+        cached_workspace / ".lake" / "packages"
+    ).resolve()
+    assert json.loads((target_workspace / "lake-manifest.json").read_text()) == manifest
 
 
 def test_legacy_workspace_can_be_reused_after_changing_output_dir(tmp_path: Path) -> None:
